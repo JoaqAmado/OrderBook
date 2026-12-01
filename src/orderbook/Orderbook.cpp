@@ -1,5 +1,8 @@
 #include "Orderbook.h"
 
+#include <algorithm>
+#include <iterator>
+
 uint64_t Order::countId = 0;
 //Order
 //Constructor
@@ -9,6 +12,11 @@ Order::Order(OrderType type_, OrderSide side_, uint64_t initialQuantity_, int64_
     ID = countId;
     remainingQuantity = initialQuantity;
     ++countId;
+}
+Order::Order(uint64_t ID_, OrderType type_, OrderSide side_, uint64_t initialQuantity_, int64_t price_, Order* nextOrder_, Order* prevOrder_) : 
+    ID(ID_), type(type_), side(side_), price(price_), initialQuantity(initialQuantity_), nextOrder(nextOrder_), prevOrder(prevOrder_)
+{
+    remainingQuantity = initialQuantity;
 }
 
 //Order Getters
@@ -24,9 +32,10 @@ Order* Order::getNextOrder() const {return nextOrder;}
 Order* Order::getPrevOrder() const {return prevOrder; }
 
 //Orderbook Getters
-std::map<int64_t, priceLevel> Orderbook::getBidPriceLevels () const {return bidPriceLevels;}
-std::map<int64_t, priceLevel> Orderbook::getAskPriceLevels () const {return askPriceLevels;}
-std::unordered_map<uint64_t, Order> Orderbook::getOrders () const {return orders;}
+const std::map<int64_t, priceLevel>& Orderbook::getBidPriceLevels () const {return bidPriceLevels;}
+const std::map<int64_t, priceLevel>& Orderbook::getAskPriceLevels () const {return askPriceLevels;}
+const std::unordered_map<uint64_t, Order>& Orderbook::getOrders () const {return orders;}
+bool Orderbook::contains(uint64_t orderId) const {return orders.count(orderId) != 0;}
 
 
 //Setters
@@ -40,72 +49,54 @@ Orderbook::Orderbook(std::unordered_map<uint64_t, Order> orders_, std::map<int64
 {}
 
 void Orderbook::add(Order order)
-{   
-    Orderbook::match(order);
+{
+    if (order.getRemainingQuantity() == 0 || orders.count(order.getID()))
+        return;
+
+    order.setNextOrder(nullptr);
+    order.setPrevOrder(nullptr);
+    match(order);
 
     if (order.getType() == OrderType::Market || order.getRemainingQuantity() == 0)
         return;
 
-    auto [it, inserted] = orders.emplace(order.getID(), std::move(order));
-    if (!inserted) return;
-    Order* stored = &(it->second);
+    // unordered_map nodes never move, so pointers into it stay valid until erase.
+    Order* stored = &orders.try_emplace(order.getID(), order).first->second;
+    auto& levels = stored->getSide() == OrderSide::Buy ? bidPriceLevels : askPriceLevels;
 
-    auto rest = [stored](auto& levels)
+    auto [lvlIt, created] = levels.try_emplace(stored->getPrice());
+    priceLevel& level = lvlIt->second;
+    if (created)
     {
-        auto [lvlIt, created] = levels.try_emplace(stored->getPrice());
-        priceLevel& level = lvlIt->second;
-
-        if (created)
-        {
-            level.price = stored->getPrice();
-            level.head = stored;
-            level.tail = stored;
-            level.quantity = stored->getRemainingQuantity();
-        }
-        else
-        {
-            level.quantity += stored->getRemainingQuantity();
-            if (!level.head)
-            {
-                level.head = stored;
-                level.tail = stored;
-            }
-            else
-            {
-                level.tail->setNextOrder(stored);
-                stored->setPrevOrder(level.tail);
-                level.tail = stored;
-            }
-        }
-    };
-
-    if (stored->getSide() == OrderSide::Buy) {rest(bidPriceLevels);}
-    else {rest(askPriceLevels);}
+        level.price = stored->getPrice();
+        level.head = stored;
+        level.tail = stored;
+        level.quantity = 0;
+    }
+    else
+    {
+        level.tail->setNextOrder(stored);
+        stored->setPrevOrder(level.tail);
+        level.tail = stored;
+    }
+    level.quantity += stored->getRemainingQuantity();
 }
 
 void Orderbook::remove(uint64_t orderId)
 {
     Order& order = orders.at(orderId);
-    auto& priceLevels = order.getSide() == OrderSide::Buy ? bidPriceLevels : askPriceLevels;
+    auto& levels = order.getSide() == OrderSide::Buy ? bidPriceLevels : askPriceLevels;
+    auto lvlIt = levels.find(order.getPrice());
+    priceLevel& level = lvlIt->second;
 
-    Order* prevOrder = order.getPrevOrder();
-    Order* nextOrder = order.getNextOrder();
-    if (prevOrder)
-    {
-        prevOrder->setNextOrder(nextOrder);
-    }else
-    {
-        priceLevels[order.getPrice()].head = nextOrder;
-    }
-    
-    if (nextOrder)
-    {
-        nextOrder->setPrevOrder(prevOrder);
-    }else
-    {
-        priceLevels[order.getPrice()].tail = prevOrder;
-    }
-    priceLevels[order.getPrice()].quantity -= order.getRemainingQuantity();
+    Order* prev = order.getPrevOrder();
+    Order* next = order.getNextOrder();
+    if (prev) prev->setNextOrder(next); else level.head = next;
+    if (next) next->setPrevOrder(prev); else level.tail = prev;
+
+    level.quantity -= order.getRemainingQuantity();
+    if (!level.head)
+        levels.erase(lvlIt);
     orders.erase(orderId);
 }
 
@@ -114,101 +105,52 @@ void Orderbook::clearPriceLevel(priceLevel& level)
     Order* order = level.head;
     while (order)
     {
+        Order* next = order->getNextOrder();   // read before erase frees the node
         orders.erase(order->getID());
-        Order* prev = order;
-        order = order->getNextOrder();
-        delete prev;
+        order = next;
     }
+    level.head = nullptr;
+    level.tail = nullptr;
+    level.quantity = 0;
 }
 
 bool Orderbook::match(Order& order)
 {
-    OrderType type = order.getType();
-    auto& levels = order.getSide() == OrderSide::Buy ? bidPriceLevels : askPriceLevels;
-    auto current = levels.begin();
+    const bool isBuy = order.getSide() == OrderSide::Buy;
+    auto& levels = isBuy ? askPriceLevels : bidPriceLevels;
+    bool matched = false;
 
-    if (order.getSide() == OrderSide::Buy)
+    while (order.getRemainingQuantity() > 0 && !levels.empty())
     {
-        if (askPriceLevels.empty()) {return false;}
+        // Best ask is the lowest price, best bid is the highest.
+        auto best = isBuy ? levels.begin() : std::prev(levels.end());
+        priceLevel& level = best->second;
 
-        priceLevel& currentPriceLevel = current->second;
-        if (type == OrderType::Market)
-        {
-            while (!askPriceLevels.empty() && currentPriceLevel.quantity <= order.getRemainingQuantity())
-            {
-                order.fill(currentPriceLevel.quantity);
-                Orderbook::clearPriceLevel(currentPriceLevel);
-                current = askPriceLevels.erase(current);
-            }
-            if (askPriceLevels.empty())
-            {
-                return true;
-            }
-            currentPriceLevel.quantity -= order.getRemainingQuantity();
-            order.fill(order.getRemainingQuantity());
-        }
-        else if (type == OrderType::Limit)
-        {
-            while (!askPriceLevels.empty() && currentPriceLevel.quantity <= order.getRemainingQuantity() && currentPriceLevel.price <= order.getPrice())
-            {
-                order.fill(currentPriceLevel.quantity);
-                Orderbook::clearPriceLevel(currentPriceLevel);
-                current = askPriceLevels.erase(current);
-            }
-            if (askPriceLevels.empty() || currentPriceLevel.price > order.getPrice())
-            {
-                return true;
-            }
-            currentPriceLevel.quantity -= order.getRemainingQuantity();
-            order.fill(order.getRemainingQuantity());
-        }
-    }
-    else if (order.getSide() == OrderSide::Sell)
-    {
-        if (!bidPriceLevels.empty()) {return false;}
+        if (order.getType() == OrderType::Limit &&
+            (isBuy ? level.price > order.getPrice() : level.price < order.getPrice()))
+            break;
 
-        priceLevel& currentPriceLevel = current->second;
-        if (order.getType() == OrderType::Market)
+        // Fill resting orders at this level in time priority.
+        while (order.getRemainingQuantity() > 0 && level.head)
         {
-            while (!bidPriceLevels.empty() && currentPriceLevel.quantity <= order.getRemainingQuantity())
-            {
-                order.fill(currentPriceLevel.quantity);
-                Orderbook::clearPriceLevel(currentPriceLevel);
-                auto prev = current;
-                --current;
-                bidPriceLevels.erase(prev);
-            }
-            if (askPriceLevels.empty())
-            {
-                return true;
-            }
-            currentPriceLevel.quantity -= order.getRemainingQuantity();
-            order.fill(order.getRemainingQuantity());
-        }
-        else if (order.getType() == OrderType::Limit)
-        {
-            while (!bidPriceLevels.empty() && currentPriceLevel.quantity <= order.getRemainingQuantity() && currentPriceLevel.price >= order.getPrice())
-            {
-                order.fill(currentPriceLevel.quantity);
-                Orderbook::clearPriceLevel(currentPriceLevel);
-                auto prev = current;
-                --current;
-                bidPriceLevels.erase(prev);
-            }
-            if (askPriceLevels.empty())
-            {
-                return true;
-            }
-            currentPriceLevel.quantity -= order.getRemainingQuantity();
-            order.fill(order.getRemainingQuantity());
-        }
-    }
+            Order* resting = level.head;
+            uint64_t qty = std::min(order.getRemainingQuantity(), resting->getRemainingQuantity());
+            order.fill(qty);
+            resting->fill(qty);
+            level.quantity -= qty;
+            matched = true;
 
-    if (order.getRemainingQuantity() == 0 && order.getType() != OrderType::Market)
-    {
-        Orderbook::remove(order.getID());
+            if (resting->getRemainingQuantity() == 0)
+            {
+                level.head = resting->getNextOrder();
+                if (level.head) level.head->setPrevOrder(nullptr);
+                else level.tail = nullptr;
+                orders.erase(resting->getID());
+            }
+        }
+
+        if (!level.head)
+            levels.erase(best);
     }
-    return true;
+    return matched;
 }
-
-

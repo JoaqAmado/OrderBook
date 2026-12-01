@@ -1,10 +1,9 @@
 #ifndef ORDERBOOK_H
 #define ORDERBOOK_H
 
-#include <iostream>
-#include <chrono>
-#include <vector>
+#include <cstdint>
 #include <map>
+#include <unordered_map>
 
 enum class OrderSide
 {
@@ -32,6 +31,7 @@ private:
     Order* prevOrder;
 
 public:
+    Order(uint64_t ID_, OrderType type_, OrderSide side_, uint64_t initialQuantity_, int64_t price_ = 0, Order* nextOrder_ = nullptr, Order* prevOrder_ = nullptr);
     Order(OrderType type_, OrderSide side_, uint64_t initialQuantity_, int64_t price_ = 0, Order* nextOrder_ = nullptr, Order* prevOrder_ = nullptr);
 
     //Getters
@@ -69,14 +69,19 @@ public:
     Orderbook();
     Orderbook(std::unordered_map<uint64_t, Order> orders_, std::map<int64_t, priceLevel> bidPriceLevels_, std::map<int64_t, priceLevel> askPriceLevels_);
     void add(Order order);
+    void addOrder(uint64_t orderId, OrderType type, OrderSide side, uint64_t initialQuantity, int64_t price);
     void remove(uint64_t orderId);
+    void cancel(uint64_t orderId, uint64_t qty);
+    void replace(uint64_t orderId);
     void clearPriceLevel(priceLevel& level);
     bool match(Order& order);
+    void execute(uint64_t orderId, uint64_t qty);
 
     //Getters
-    std::map<int64_t, priceLevel> getBidPriceLevels () const;
-    std::map<int64_t, priceLevel> getAskPriceLevels () const;
-    std::unordered_map<uint64_t, Order> getOrders () const;
+    const std::map<int64_t, priceLevel>& getBidPriceLevels () const;
+    const std::map<int64_t, priceLevel>& getAskPriceLevels () const;
+    const std::unordered_map<uint64_t, Order>& getOrders () const;
+    bool contains(uint64_t orderId) const;
 };
 
 #endif

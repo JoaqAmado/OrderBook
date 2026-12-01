@@ -4,6 +4,10 @@ project(Orderbook VERSION 1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
 include(FetchContent)
 FetchContent_Declare(
   googletest
@@ -20,7 +24,7 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(googletest benchmark)
 
-add_library(OrderbookLib src/orderbook/orderbook.cpp)
+add_library(OrderbookLib src/orderbook/Orderbook.cpp)
 target_include_directories(OrderbookLib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 enable_testing()
